@@ -1,6 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import date, timedelta
+import threading
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
@@ -89,6 +91,8 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +123,38 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingOrderLine(BaseModel):
+    sku: str
+    quantity: int
+
+class CreateRestockingOrderRequest(BaseModel):
+    budget: float
+    items: List[RestockingOrderLine]
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    line_total: float
+    lead_time_days: int
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockingOrderItem]
+    total_cost: float
+    budget: float
+    status: str
+    submitted_date: str
+    lead_time_days: int
+    expected_delivery: str
+
+# Submitted restocking orders live only in process memory: they are lost when
+# the server restarts, consistent with the rest of this read-only demo data.
+restocking_orders: List[dict] = []
+restocking_orders_lock = threading.Lock()
 
 # API endpoints
 @app.get("/")
@@ -178,6 +214,70 @@ def get_backlog():
         item_dict["has_purchase_order"] = has_po
         result.append(item_dict)
     return result
+
+@app.get("/api/restocking-orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get submitted restocking orders, newest first"""
+    # Orders are appended in submission order, so reversing gives newest first
+    # without relying on same-second timestamps to break ties.
+    return list(reversed(restocking_orders))
+
+@app.post("/api/restocking-orders", response_model=RestockingOrder, status_code=201)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order for demand-forecast items"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+    if request.budget < 0:
+        raise HTTPException(status_code=400, detail="Budget cannot be negative")
+    skus = [line.sku for line in request.items]
+    if len(skus) != len(set(skus)):
+        # One line per SKU keeps order totals clear and SKU usable as a UI key.
+        raise HTTPException(status_code=400, detail="Duplicate SKU in order items")
+
+    forecasts_by_sku = {f["item_sku"]: f for f in demand_forecasts}
+    lines = []
+    for line in request.items:
+        forecast = forecasts_by_sku.get(line.sku)
+        if forecast is None:
+            raise HTTPException(status_code=400, detail=f"Unknown SKU: {line.sku}")
+        if line.quantity <= 0:
+            raise HTTPException(status_code=400, detail=f"Quantity must be positive for {line.sku}")
+        # Price and lead time come from server data, never from the request,
+        # so a client cannot under-report cost to squeeze an order under budget.
+        lines.append({
+            "sku": line.sku,
+            "name": forecast["item_name"],
+            "quantity": line.quantity,
+            "unit_cost": forecast["unit_cost"],
+            "line_total": round(line.quantity * forecast["unit_cost"], 2),
+            "lead_time_days": forecast["lead_time_days"],
+        })
+
+    total_cost = round(sum(l["line_total"] for l in lines), 2)
+    # Small tolerance absorbs float rounding between client and server totals.
+    if total_cost > request.budget + 0.005:
+        raise HTTPException(status_code=400, detail=f"Order total {total_cost} exceeds budget {request.budget}")
+
+    # The order ships as one delivery, so it arrives when its slowest item does.
+    lead_time_days = max(l["lead_time_days"] for l in lines)
+    today = date.today()
+    # Sync endpoints run in a thread pool; the lock makes reading the next
+    # sequence number and appending atomic so concurrent POSTs can't share an ID.
+    with restocking_orders_lock:
+        order_seq = len(restocking_orders) + 1
+        order = {
+            "id": f"rst-{order_seq}",
+            "order_number": f"RST-{order_seq:04d}",
+            "items": lines,
+            "total_cost": total_cost,
+            "budget": request.budget,
+            "status": "Submitted",
+            "submitted_date": today.isoformat(),
+            "lead_time_days": lead_time_days,
+            "expected_delivery": (today + timedelta(days=lead_time_days)).isoformat(),
+        }
+        restocking_orders.append(order)
+    return order
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(

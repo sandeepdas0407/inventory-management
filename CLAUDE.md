@@ -54,6 +54,8 @@ npm install && npm run dev
 - `GET /api/dashboard/summary` - All filters
 - `GET /api/demand`, `/api/backlog` - No filters
 - `GET /api/spending/*` - Summary, monthly, categories, transactions
+- `GET /api/restocking-orders` - Submitted restocking orders, newest first (in-memory, reset on restart)
+- `POST /api/restocking-orders` - Body `{budget, items:[{sku, quantity}]}`; server prices items from demand forecasts and rejects orders over budget
 
 ## Common Issues
 1. Use unique keys in v-for (not `index`) - use `sku`, `month`, etc.
@@ -68,6 +70,9 @@ npm install && npm run dev
 - Backend: `server/main.py`, `server/mock_data.py`
 - Data: `server/data/*.json`
 - Styles: `client/src/App.vue`
+
+## Code Comments
+- Always document non-obvious logic changes with comments (edge cases, workarounds, why an approach was chosen). Skip comments on self-explanatory code.
 
 ## Design System
 - Colors: Slate/gray (#0f172a, #64748b, #e2e8f0)
